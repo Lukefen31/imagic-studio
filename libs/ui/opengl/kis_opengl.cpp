@@ -1212,10 +1212,12 @@ bool KisOpenGL::selectAngleSurfaceConfig(bool useWarp, bool enableDebug, KisOpen
                                            info->isSupportedVersion());
 
     // WARP ships with every Windows 10/11 install, so it stays selectable
-    // next to Direct3D 11. Desktop OpenGL was deliberately not probed.
-    OpenGLRenderers supported = OpenGLRenderers(renderer);
+    // next to Direct3D 11, and Direct3D 11 stays selectable while WARP is in
+    // use so the user can switch back (a restart probes it again). Desktop
+    // OpenGL was deliberately not probed.
+    OpenGLRenderers supported = OpenGLRenderers(RendererOpenGLES);
     supported |= RendererSoftware;
-    overrideSupportedRenderers(supported, renderer);
+    overrideSupportedRenderers(supported, RendererOpenGLES);
     overrideOpenGLWarningString({});
 
     return true;

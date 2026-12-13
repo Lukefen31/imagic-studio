@@ -111,6 +111,7 @@ public Q_SLOTS:
 
 private Q_SLOTS:
     void slotSetLongPress(bool enabled);
+    void processRemoteArguments();
 
 private:
     /// @return the number of autosavefiles opened
