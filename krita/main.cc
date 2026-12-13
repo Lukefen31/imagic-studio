@@ -208,7 +208,9 @@ const char *stageName(LONG stage)
 
 bool isStartupStageName(const QString &name)
 {
-    return name == QLatin1String("gl_probe") || name == QLatin1String("app_init") || name == QLatin1String("window");
+    // "gpu_crash" is written by failHard() for a graphics-driver crash after the window was up.
+    return name == QLatin1String("gl_probe") || name == QLatin1String("app_init") || name == QLatin1String("window")
+        || name == QLatin1String("gpu_crash");
 }
 
 constexpr int kMaxRelaunches = 3;
@@ -222,6 +224,9 @@ wchar_t g_exePath[MAX_PATH * 4] = {0};
 wchar_t g_logDir[MAX_PATH * 4] = {0};
 wchar_t g_fatalText[1024] = {0};
 LPTOP_LEVEL_EXCEPTION_FILTER g_chainedFilter = nullptr;
+wchar_t g_rcPath[MAX_PATH * 4] = {0};
+void *volatile g_faultAddress = nullptr;
+void *g_testFaultAddress = nullptr;
 QtMessageHandler g_previousMessageHandler = nullptr;
 
 int envInt(const wchar_t *name)
@@ -265,6 +270,39 @@ bool relaunchSelf()
     return true;
 }
 
+/// True when the crashing instruction sits in a graphics driver or a GL/D3D
+/// runtime. Only reads static buffers and Win32 module info, so it is safe to
+/// call from the unhandled-exception filter.
+bool faultInGraphicsModule()
+{
+    if (!g_faultAddress) return false;
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(g_faultAddress), &module) || !module) {
+        return false;
+    }
+    wchar_t path[MAX_PATH * 2] = {0};
+    if (!GetModuleFileNameW(module, path, MAX_PATH * 2 - 1)) return false;
+    const wchar_t *base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    static wchar_t lower[128];
+    wcsncpy(lower, base, 127);
+    lower[127] = 0;
+    _wcslwr(lower);
+    // NVIDIA (nvoglv, nvwgf2um, nvd3dum), AMD (atio, atidxx, amdxx, aticfx, amdvlk),
+    // Intel (igd, ig9, igc), Mesa/software GL, and the OpenGL, ANGLE, Direct3D
+    // and DXGI runtimes.
+    static const wchar_t *const kGraphicsModules[] = {
+        L"nvoglv", L"nvwgf2um", L"nvd3dum", L"nvldumd", L"atio", L"atidxx", L"amdxx", L"aticfx", L"amdvlk",
+        L"igd", L"ig9", L"igc", L"opengl32", L"libglesv2", L"libegl", L"d3d9", L"d3d10", L"d3d11", L"d3d12",
+        L"d3dcompiler", L"dxgi", L"vulkan", L"mesa", L"libgallium",
+    };
+    for (const wchar_t *needle : kGraphicsModules) {
+        if (wcsstr(lower, needle)) return true;
+    }
+    return false;
+}
+
 [[noreturn]] void failHard(DWORD code)
 {
     if (InterlockedExchange(&g_reported, 1)) {
@@ -278,19 +316,30 @@ bool relaunchSelf()
         TerminateProcess(GetCurrentProcess(), 3);
     }
 
+    // The window has been up for a while, so the startup recovery above does not
+    // apply. If the fault is inside a graphics driver or a GL/D3D runtime (first
+    // paint or texture upload of a big photo, for example), remember it so the
+    // next launch starts one safe graphics level higher instead of crashing the
+    // same way again. Other crashes leave the graphics settings alone.
+    const bool graphicsCrashAfterStart = !duringStartup && stage == StageRunning && g_ownsMarker && faultInGraphicsModule();
+    if (graphicsCrashAfterStart && g_rcPath[0]) {
+        WritePrivateProfileStringW(L"imagicStartup", L"stage", L"gpu_crash", g_rcPath);
+    }
+
     static wchar_t message[4096];
     _snwprintf(message, 4095,
                L"imagic studio %ls and had to close.\n\n"
                L"Error code: 0x%08lX (stage: %hs)%ls%ls\n\n"
                L"What usually helps:\n"
                L"1. Install the latest graphics driver for your PC (from Intel, AMD, NVIDIA or your laptop maker), restart Windows, then open imagic studio again.\n"
-               L"2. If it still closes, email snap@imagic.ink and attach imagic-studio.log and imagic-studiocrash.log from this folder:\n%ls",
+               L"2. If it still closes, email snap@imagic.ink and attach imagic-studio.log and imagic-studiocrash.log from this folder:\n%ls%ls",
                duringStartup ? L"could not start" : L"ran into a problem",
                code,
                stageName(stage),
                g_fatalText[0] ? L"\nDetails: " : L"",
                g_fatalText,
-               g_logDir);
+               g_logDir,
+               graphicsCrashAfterStart ? L"\n\nThe crash happened inside the graphics driver. The next time you open imagic studio it will use a safer graphics mode." : L"");
     message[4095] = 0;
     MessageBoxW(nullptr, message, L"imagic studio", MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
     TerminateProcess(GetCurrentProcess(), 3);
@@ -308,6 +357,8 @@ LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS *info)
         g_chainedFilter(info);
     }
     const DWORD code = (info && info->ExceptionRecord) ? info->ExceptionRecord->ExceptionCode : 0;
+    g_faultAddress = g_testFaultAddress ? g_testFaultAddress
+                  : (info && info->ExceptionRecord) ? info->ExceptionRecord->ExceptionAddress : nullptr;
     failHard(code);
 }
 
@@ -339,6 +390,10 @@ void installCrashGuards()
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", g_logDir, MAX_PATH * 4 - 1);
     if (n == 0 || n >= MAX_PATH * 4 - 1) {
         wcsncpy(g_logDir, L"%LOCALAPPDATA%", MAX_PATH * 4 - 1);
+    } else {
+        // Same file the QSettings below write to (GenericConfigLocation on Windows).
+        _snwprintf(g_rcPath, MAX_PATH * 4 - 1, L"%ls\\imagic-studiodisplayrc", g_logDir);
+        g_rcPath[MAX_PATH * 4 - 1] = 0;
     }
     SetUnhandledExceptionFilter(unhandledExceptionFilter);
     signal(SIGABRT, abortHandler);
@@ -375,6 +430,13 @@ void maybeTestCrash(const char *stage, int safeLevel)
     if (parts.first() != QLatin1String(stage)) return;
     const int belowLevel = parts.size() > 1 ? parts[1].toInt() : kMaxSafeLevel + 1;
     if (safeLevel >= belowLevel) return;
+    if (QLatin1String(stage) == QLatin1String("running_gpu")) {
+        // Pretend the fault sits inside the OpenGL runtime, to test the
+        // graphics-crash-after-start recovery without a real driver bug.
+        if (HMODULE gl = LoadLibraryW(L"opengl32.dll")) {
+            g_testFaultAddress = reinterpret_cast<void *>(GetProcAddress(gl, "glFlush"));
+        }
+    }
     volatile int *nowhere = nullptr;
     *nowhere = 1;
 }
@@ -419,6 +481,7 @@ bool onlyIntelGpu(QString *adapters)
 struct Decision {
     int safeLevel = 0;
     bool recovered = false;
+    bool graphicsCrash = false;
     QString previousStage;
 };
 
@@ -461,6 +524,7 @@ Decision decide(QSettings &rc)
     if (isStartupStageName(d.previousStage)) {
         d.safeLevel = qMin(d.safeLevel + 1, kMaxSafeLevel);
         d.recovered = true;
+        d.graphicsCrash = d.previousStage == QLatin1String("gpu_crash");
     }
 
     const int forced = envInt(L"IMAGIC_STUDIO_SAFE_GRAPHICS");
@@ -1291,21 +1355,25 @@ if (!qEnvironmentVariableIsEmpty("KRITA_OPENGL_DEBUG")) {
     imagicStartup::maybeTestCrash("window", startupDecision.safeLevel);
     // Count the start as good once the window has been up for a few seconds
     // (first paint and plugin loading happen in that window of time).
-    QTimer::singleShot(3000, &app, [&kritarc]() {
+    QTimer::singleShot(3000, &app, [&kritarc, safeLevel = startupDecision.safeLevel]() {
         imagicStartup::setStage(kritarc, imagicStartup::StageRunning);
+        imagicStartup::maybeTestCrash("running_gpu", safeLevel);
         SetEnvironmentVariableW(L"IMAGIC_STUDIO_RELAUNCH", nullptr);
         KisUsageLogger::log(QStringLiteral("imagic studio startup: main window is up"));
     });
     if (startupDecision.recovered) {
         const int level = startupDecision.safeLevel;
-        QTimer::singleShot(500, &app, [level]() {
+        const bool graphicsCrash = startupDecision.graphicsCrash;
+        QTimer::singleShot(500, &app, [level, graphicsCrash]() {
             KisMainWindow *mw = KisPart::instance()->currentMainwindow();
             QMessageBox::information(mw,
                                      QStringLiteral("imagic studio"),
-                                     QStringLiteral("imagic studio did not finish starting last time, so it is now using a safer graphics mode (level %1 of 3).\n\n"
+                                     QStringLiteral("%2 so it is now using a safer graphics mode (level %1 of 3).\n\n"
                                                     "Everything works, but the canvas may feel slower. Installing the latest graphics driver for your PC usually fixes the cause. "
                                                     "Afterwards you can switch the renderer back in Settings > Configure imagic studio > Display.")
-                                         .arg(level));
+                                         .arg(level)
+                                         .arg(graphicsCrash ? QStringLiteral("imagic studio closed because of a graphics problem last time,")
+                                                            : QStringLiteral("imagic studio did not finish starting last time,")));
         });
     }
 #endif

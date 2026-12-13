@@ -101,3 +101,17 @@ level 3 and opening; permanent crash at gl_probe, app_init and window all
 ending in the error dialog (DrMingw log written); Settings reset; second
 launch handing off. Not tested: the NSIS installer run itself (needs UAC
 elevation; script unchanged since 1.0.2) and real Intel hardware.
+
+## 2026-12-13: graphics-driver crash after the window is up now steps the graphics level down
+
+A customer reported studio "crashing right after opening photos, RAW or JPEG".
+It does not reproduce on Windows 11 / NVIDIA with 1.0.0, 1.0.2 and 1.0.3 (30
+runs, all four graphics levels, 1 to 5 photos, 24 to 51 MP, RAW and JPEG).
+What a forced crash did show: the 1.0.3 crash guard stops relaunching 3 s after
+the window is up, so a driver crash while painting or uploading a big photo
+(the canvas is created when a photo opens) ended in a dialog and the next
+launch started at the same graphics level. failHard() now checks whether the
+faulting instruction is inside a graphics driver or GL/D3D runtime and, if so,
+marks the next launch to start one safe level higher. Other crashes leave the
+graphics settings alone. Test hook: IMAGIC_STUDIO_TEST_CRASH=running_gpu[:level].
+Not verified on real affected hardware.
