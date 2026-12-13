@@ -101,3 +101,21 @@ level 3 and opening; permanent crash at gl_probe, app_init and window all
 ending in the error dialog (DrMingw log written); Settings reset; second
 launch handing off. Not tested: the NSIS installer run itself (needs UAC
 elevation; script unchanged since 1.0.2) and real Intel hardware.
+
+## 2026-12-13: 1.0.4, several files at once, recovery from late graphics crashes
+
+- Opening a selection in Explorer starts one process per file. One instance
+  now starts up (named mutex), the others wait until it listens and pass
+  their files on. KisApplication queues passed files and opens them one at a
+  time, after startup and never on top of a dialog.
+- If the first instance does not answer for 60 s, one message says so. The
+  waiting instances keep their files and take over when it ends.
+- A crash inside a graphics driver or GL/D3D runtime with the window up makes
+  the next launch use a different renderer (Direct3D 11 to WARP, desktop
+  OpenGL to Direct3D 11). After 5 clean runs the normal mode is tried again;
+  if it crashes again the wait doubles, up to 40.
+- Test hook: IMAGIC_STUDIO_TEST_CRASH=running_gpu[:below-level].
+
+Tested on Windows 11 with NVIDIA graphics; crashes were forced. Not tested:
+Intel and AMD hardware, raw formats other than ARW. Known: `--export` beside
+an open studio hangs on the locked resource database, as before.

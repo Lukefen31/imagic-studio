@@ -190,7 +190,9 @@ public:
     KisLongPressEventFilter *longPressEventFilter {nullptr};
     QPointer<KisMainWindow> mainWindow; // The first mainwindow we create on startup
     bool batchRun {false};
-    QVector<QByteArray> earlyRemoteArguments;
+    QVector<QByteArray> pendingRemoteArguments;
+    bool started {false};
+    bool processingRemoteArguments {false};
     QVector<QString> earlyFileOpenEvents;
     QScopedPointer<KisExtendedModifiersMapperPluginInterface> extendedModifiersPluginInterface;
 #ifdef Q_OS_ANDROID
@@ -844,9 +846,9 @@ bool KisApplication::start(const KisApplicationArguments &args)
         d->splashScreen->displayRecentFiles(true);
     }
 
-    Q_FOREACH(const QByteArray &message, d->earlyRemoteArguments) {
-        executeRemoteArguments(message, d->mainWindow);
-    }
+    // Handle the files other instances passed to us while we were starting.
+    d->started = true;
+    QTimer::singleShot(0, this, &KisApplication::processRemoteArguments);
 
     KisUsageLogger::writeSysInfo(KisUsageLogger::screenInformation());
 
@@ -1113,21 +1115,44 @@ void KisApplication::executeRemoteArguments(QByteArray message, KisMainWindow *m
 
 void KisApplication::remoteArguments(const QString &message)
 {
+    // Only queue here. This is called from inside the local socket callback:
+    // opening a document right away could run a dialog (e.g. raw import) in
+    // it, which would block the next instances, and during startup the main
+    // window exists before the resources are ready.
+    d->pendingRemoteArguments << QByteArray::fromBase64(message.toLatin1());
+    if (QWidget *dialog = QApplication::activeModalWidget()) {
+        dialog->activateWindow();
+    }
+    QTimer::singleShot(0, this, &KisApplication::processRemoteArguments);
+}
+
+void KisApplication::processRemoteArguments()
+{
+    if (!d->started || d->processingRemoteArguments || d->pendingRemoteArguments.isEmpty()) return;
+
+    // One at a time, and never on top of an open dialog.
+    if (QApplication::activeModalWidget()) {
+        QTimer::singleShot(500, this, &KisApplication::processRemoteArguments);
+        return;
+    }
+
     // check if we have any mainwindow
     KisMainWindow *mw = qobject_cast<KisMainWindow*>(qApp->activeWindow());
 
     if (!mw && KisPart::instance()->mainWindows().size() > 0) {
         mw = KisPart::instance()->mainWindows().first();
     }
+    if (!mw) return;
 
-    const QByteArray unpackedMessage =
-        QByteArray::fromBase64(message.toLatin1());
+    d->processingRemoteArguments = true;
+    const QPointer<KisMainWindow> guard(mw);
+    executeRemoteArguments(d->pendingRemoteArguments.takeFirst(), mw);
+    d->processingRemoteArguments = false;
 
-    if (!mw) {
-        d->earlyRemoteArguments << unpackedMessage;
-        return;
+    if (!d->pendingRemoteArguments.isEmpty()) {
+        QTimer::singleShot(0, this, &KisApplication::processRemoteArguments);
     }
-    executeRemoteArguments(unpackedMessage, mw);
+    if (!guard) return;
 
     // imagic studio: launching the app again while it runs brings the
     // existing window to the front instead of appearing to do nothing.
