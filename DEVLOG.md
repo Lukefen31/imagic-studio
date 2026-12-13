@@ -101,23 +101,3 @@ level 3 and opening; permanent crash at gl_probe, app_init and window all
 ending in the error dialog (DrMingw log written); Settings reset; second
 launch handing off. Not tested: the NSIS installer run itself (needs UAC
 elevation; script unchanged since 1.0.2) and real Intel hardware.
-
-## 2026-12-13: opening several files at once, and the crash guard after startup
-
-**Several files at once.** Opening a selection in Explorer starts one process
-per file. A file passed to the first instance was opened inside the local
-socket callback, before the resources were loaded or while a raw import dialog
-was open: "There are no brush presets available", a locked resource database
-and instances stuck on the splash screen. Now one instance starts up (a named
-mutex decides which), the others wait until it listens and pass their files
-on, and KisApplication queues them and opens them one at a time, after startup
-and never on top of a dialog.
-
-**Crash guard.** A crash inside a graphics driver or GL/D3D runtime after the
-window is up makes the next launch use a different renderer (Direct3D 11 to
-WARP, desktop OpenGL to Direct3D 11). Modules are matched from the start of
-the file name. Reopening while the old process is still exiting works, and a
-crash on a worker thread keeps its marker. After 5 clean runs in a safe mode
-the normal mode is tried again; if it crashes again the wait doubles, up to
-40. Direct3D 11 can be selected in Settings while software rendering is in
-use. Test hook: IMAGIC_STUDIO_TEST_CRASH=running_gpu[:below-level].
