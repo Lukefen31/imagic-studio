@@ -501,6 +501,33 @@ bool onlyIntelGpu(QString *adapters)
     return sawAny && allIntel;
 }
 
+HANDLE g_waitDone = nullptr;
+DWORD g_waitNoticeThread = 0;
+
+/// Tells the user why nothing happens when the other instance does not answer
+/// for a minute. One message for all waiting instances: whoever shows it holds
+/// a mutex, for a while longer after it is closed, and the others stay quiet.
+/// The instance itself keeps waiting, so its files are not lost.
+DWORD WINAPI waitNoticeThread(LPVOID mutexName)
+{
+    if (WaitForSingleObject(g_waitDone, 60000) != WAIT_TIMEOUT) return 0;
+    HANDLE notice = CreateMutexW(nullptr, FALSE, static_cast<const wchar_t *>(mutexName));
+    if (!notice || WaitForSingleObject(notice, 0) == WAIT_TIMEOUT) return 0;
+    MessageBoxW(nullptr,
+                L"imagic studio is still starting. If nothing happens, close it in Task Manager and open it again.",
+                L"imagic studio", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    WaitForSingleObject(g_waitDone, 30000);
+    ReleaseMutex(notice);
+    CloseHandle(notice);
+    return 0;
+}
+
+BOOL CALLBACK closeNotice(HWND window, LPARAM)
+{
+    PostMessageW(window, WM_CLOSE, 0, 0);
+    return TRUE;
+}
+
 /// Called before anything is probed or written. Returns true if this process
 /// is the one that starts up, false if another instance is ready to take our
 /// files. Waits while another instance is starting or still exiting.
@@ -532,9 +559,26 @@ bool waitForInstance()
     if (!g_instanceMutex || !g_instanceReady) return true;
 
     const HANDLE handles[] = {g_instanceMutex, g_instanceReady};
-    const DWORD r = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-    if (r == WAIT_OBJECT_0 + 1) return false;
+    if (WaitForSingleObject(g_instanceMutex, 0) == WAIT_TIMEOUT) {
+        static wchar_t noticeName[96];
+        _snwprintf(noticeName, 95, L"Local\\imagic-studio-instance-%016llx-notice", hash);
+        g_waitDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (HANDLE thread = CreateThread(nullptr, 0, waitNoticeThread, noticeName, 0, &g_waitNoticeThread)) {
+            CloseHandle(thread);
+        }
+        if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) return false;
+        SetEvent(g_waitDone);
+        EnumThreadWindows(g_waitNoticeThread, closeNotice, 0);
+    }
     ResetEvent(g_instanceReady);
+    return true;
+}
+
+/// True once no other instance is running or starting any more.
+bool otherInstanceEnded()
+{
+    if (WaitForSingleObject(g_instanceMutex, 500) == WAIT_TIMEOUT) return false;
+    ReleaseMutex(g_instanceMutex);
     return true;
 }
 
@@ -1356,9 +1400,14 @@ if (!qEnvironmentVariableIsEmpty("KRITA_OPENGL_DEBUG")) {
             // Let the running imagic studio bring its window to the front.
             AllowSetForegroundWindow(ASFW_ANY);
             // It may be busy (first start, a big raw file), so wait for its
-            // answer. This returns at once if it ends meanwhile.
-            if (app.isRunning() && app.sendMessage(args.serialize().toBase64(), 600000)) {
-                return 0;
+            // answer: sending twice would open the files twice. This returns
+            // at once if it ends meanwhile, or if it cannot be reached yet.
+            const int oneDay = 24 * 60 * 60 * 1000;
+            while (app.isRunning()) {
+                if (app.sendMessage(args.serialize().toBase64(), oneDay)) {
+                    return 0;
+                }
+                if (imagicStartup::otherInstanceEnded()) break;
             }
             imagicStartup::restartAsFirstInstance();
         }
